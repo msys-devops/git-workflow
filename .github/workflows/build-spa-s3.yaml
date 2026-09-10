@@ -1,0 +1,396 @@
+name: Build SPA & Publish to S3
+
+# Static-SPA replacement for the build-cra-v-arm + kubernetes-rollout pair.
+#
+# The app is built on the runner (no docker image, so a plain x86 runner is fine -
+# the ARM/Graviton constraint only applies to images that have to run on t4g nodes)
+# and published to an S3 bucket fronted by CloudFront.
+#
+# Publishing model - deliberate, do not "simplify" it:
+#   The distribution's origin_path is Terraform-managed and points at the bucket
+#   root. Moving a release pointer with `cloudfront update-distribution` would
+#   drift from Terraform state, so the pipeline never touches the distribution
+#   config. Instead every build is archived immutably under releases/<tag>-<sha>/
+#   for rollback, and then copied over the bucket root: hashed assets first
+#   (never with --delete, so viewers still holding a previous index.html keep
+#   resolving their chunks), then index.html and version.json last. That ordering
+#   is what makes the swap effectively atomic.
+#
+# Versioning: the release tag is pushed in the *infra* repo while the app is
+# checked out from a separate repo at a branch, so the tag cannot pin the app
+# commit. The app repo's resolved SHA therefore goes into both the release prefix
+# and version.json, which is what makes a build traceable to a commit.
+
+on:
+  workflow_call:
+    inputs:
+      aws_region:
+        required: true
+        type: string
+      environment:
+        required: true
+        type: string
+      repository:
+        description: App repository to build, e.g. msys-pgc/vortex-ui
+        required: true
+        type: string
+      branch:
+        description: Ref in the app repository to check out
+        required: true
+        type: string
+      project_dir:
+        description: Path under the workspace the app repo is checked out to
+        required: true
+        type: string
+      build_dir:
+        description: Build output directory, relative to project_dir (e.g. apps/crm-core/build)
+        required: true
+        type: string
+      node_version:
+        required: true
+        type: string
+      s3_bucket:
+        required: true
+        type: string
+      distribution_id:
+        required: true
+        type: string
+      release_tag:
+        description: Pushed release tag, e.g. ui-dev-v0.0.1 (caller passes github.ref_name)
+        required: true
+        type: string
+      app_env:
+        description: Build env label stamped into the UI - dev/stg/preprod, empty for prod
+        required: false
+        type: string
+        default: ""
+      keep_releases:
+        description: Number of release prefixes to retain under releases/
+        required: false
+        type: number
+        default: 10
+      verify_url:
+        description: Public base URL of the distribution; /version.json is fetched from it
+        required: true
+        type: string
+      env_file:
+        description: >-
+          Where to decode the `envs` secret, relative to project_dir.
+          Defaults to <parent of build_dir>/.env, which is the layout the
+          existing UI Dockerfiles use (apps/crm-core/build -> apps/crm-core/.env).
+        required: false
+        type: string
+        default: ""
+      build_command:
+        required: false
+        type: string
+        default: npm run build
+
+    secrets:
+      aws_access_key_id:
+        required: true
+      aws_secret_access_key:
+        required: true
+      submodule_ssh_key:
+        required: true
+      envs:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Build & Publish
+    runs-on: ubuntu-24.04
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.verify_url }}
+    # Two publishes racing on the same bucket root would interleave the asset
+    # sync and the index.html swap. Queue them instead of cancelling: a cancelled
+    # run could leave the root half-updated.
+    concurrency:
+      group: spa-publish-${{ inputs.s3_bucket }}
+      cancel-in-progress: false
+
+    steps:
+    - name: Checkout app repository
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ inputs.repository }}
+        ref: ${{ inputs.branch }}
+        path: ${{ inputs.project_dir }}
+        ssh-key: ${{ secrets.submodule_ssh_key }}
+        submodules: recursive
+
+    - name: Resolve release metadata
+      id: meta
+      env:
+        RELEASE_TAG: ${{ inputs.release_tag }}
+        APP_ENV: ${{ inputs.app_env }}
+        PROJECT_DIR: ${{ inputs.project_dir }}
+        BUILD_DIR: ${{ inputs.build_dir }}
+        ENV_FILE: ${{ inputs.env_file }}
+      run: |
+        set -euo pipefail
+
+        app_sha="$(git -C "$PROJECT_DIR" rev-parse HEAD)"
+        app_short_sha="${app_sha:0:12}"
+
+        # ui-dev-v0.0.1 -> v0.0.1 . Empty is tolerated: the app then falls back to
+        # the version in its package.json, same as the docker build did.
+        release_version="$(printf '%s' "$RELEASE_TAG" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' || true)"
+
+        env_file="$ENV_FILE"
+        if [ -z "$env_file" ]; then
+          env_file="$(dirname "$BUILD_DIR")/.env"
+        fi
+
+        {
+          echo "app_sha=$app_sha"
+          echo "app_short_sha=$app_short_sha"
+          echo "release_version=$release_version"
+          echo "release_prefix=releases/${RELEASE_TAG}-${app_short_sha}"
+          echo "env_file=$env_file"
+          echo "build_path=${GITHUB_WORKSPACE}/${PROJECT_DIR}/${BUILD_DIR}"
+        } >> "$GITHUB_OUTPUT"
+
+        echo "Release tag   : $RELEASE_TAG"
+        echo "App commit    : $app_sha ($PROJECT_DIR)"
+        echo "Stamped version: ${APP_ENV:+$APP_ENV-}${release_version:-<package.json>}"
+        echo "Release prefix: releases/${RELEASE_TAG}-${app_short_sha}"
+
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node_version }}
+
+    - name: Write build environment
+      env:
+        ENVS: ${{ secrets.envs }}
+        PROJECT_DIR: ${{ inputs.project_dir }}
+        ENV_FILE: ${{ steps.meta.outputs.env_file }}
+      run: |
+        set -euo pipefail
+        target="${PROJECT_DIR}/${ENV_FILE}"
+        mkdir -p "$(dirname "$target")"
+        printf '%s' "$ENVS" | base64 -d > "$target"
+        # Contents are secret; only report shape.
+        echo "Decoded $(wc -c < "$target") bytes / $(grep -c . "$target" || true) entries into $target"
+
+    - name: Install dependencies
+      working-directory: ${{ inputs.project_dir }}
+      run: npm ci
+
+    - name: Build
+      working-directory: ${{ inputs.project_dir }}
+      env:
+        BUILD_COMMAND: ${{ inputs.build_command }}
+        # Read by the app's vite config to render e.g. "dev-v0.0.1" (or
+        # "dev-v0.0.1-2" on a re-run). Same three values the docker build passed
+        # as build-args; here they are plain build-time env vars.
+        APP_RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
+        APP_BUILD_ATTEMPT: ${{ github.run_attempt }}
+        APP_BUILD_ENV: ${{ inputs.app_env }}
+      run: |
+        set -euo pipefail
+        eval "$BUILD_COMMAND"
+
+    - name: Write version.json
+      env:
+        BUILD_PATH: ${{ steps.meta.outputs.build_path }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+        RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
+        APP_ENV: ${{ inputs.app_env }}
+        APP_REPOSITORY: ${{ inputs.repository }}
+        APP_BRANCH: ${{ inputs.branch }}
+        APP_SHA: ${{ steps.meta.outputs.app_sha }}
+        BUILD_ATTEMPT: ${{ github.run_attempt }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        if [ ! -d "$BUILD_PATH" ]; then
+          echo "::error::build_dir does not exist after the build: $BUILD_PATH"
+          exit 1
+        fi
+        if [ ! -f "$BUILD_PATH/index.html" ]; then
+          echo "::error::no index.html in $BUILD_PATH - not a static SPA build"
+          exit 1
+        fi
+        jq -n \
+          --arg release_tag     "$RELEASE_TAG" \
+          --arg version         "$RELEASE_VERSION" \
+          --arg app_env         "$APP_ENV" \
+          --arg app_repository  "$APP_REPOSITORY" \
+          --arg app_branch      "$APP_BRANCH" \
+          --arg app_commit      "$APP_SHA" \
+          --arg build_attempt   "$BUILD_ATTEMPT" \
+          --arg build_run_url   "$RUN_URL" \
+          --arg built_at        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          '$ARGS.named' > "$BUILD_PATH/version.json"
+        cat "$BUILD_PATH/version.json"
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.aws_access_key_id }}
+        aws-secret-access-key: ${{ secrets.aws_secret_access_key }}
+        aws-region: ${{ inputs.aws_region }}
+
+    - name: Reject a colliding release prefix
+      env:
+        BUCKET: ${{ inputs.s3_bucket }}
+        RELEASE_PREFIX: ${{ steps.meta.outputs.release_prefix }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+      run: |
+        set -euo pipefail
+        # release() deletes and recreates tags, so the same version string can be
+        # pushed twice. If the app SHA is unchanged the archive would be identical
+        # and this is a no-op re-run - but we cannot tell that apart from two
+        # different builds claiming one version, so refuse either way.
+        existing="$(aws s3api list-objects-v2 \
+          --bucket "$BUCKET" \
+          --prefix "${RELEASE_PREFIX}/" \
+          --max-items 1 \
+          --query 'Contents[0].Key' \
+          --output text)"
+        if [ -n "$existing" ] && [ "$existing" != "None" ]; then
+          echo "::error::s3://${BUCKET}/${RELEASE_PREFIX}/ already exists (e.g. ${existing})."
+          echo "::error::${RELEASE_TAG} was already published from this commit. Cut a new version rather than recreating the tag."
+          exit 1
+        fi
+        echo "s3://${BUCKET}/${RELEASE_PREFIX}/ is free"
+
+    - name: Archive release
+      env:
+        BUILD_PATH: ${{ steps.meta.outputs.build_path }}
+        BUCKET: ${{ inputs.s3_bucket }}
+        RELEASE_PREFIX: ${{ steps.meta.outputs.release_prefix }}
+      run: |
+        set -euo pipefail
+        # Immutable record of exactly what went live - the rollback source.
+        aws s3 sync "$BUILD_PATH" "s3://${BUCKET}/${RELEASE_PREFIX}/" --only-show-errors
+        echo "Archived to s3://${BUCKET}/${RELEASE_PREFIX}/"
+
+    - name: Publish hashed assets
+      env:
+        BUILD_PATH: ${{ steps.meta.outputs.build_path }}
+        BUCKET: ${{ inputs.s3_bucket }}
+      run: |
+        set -euo pipefail
+        # Content-hashed filenames, so they can be cached forever. NEVER --delete:
+        # a viewer still holding the previous index.html must keep resolving its
+        # chunks, and rollback needs the old assets present too.
+        aws s3 sync "$BUILD_PATH" "s3://${BUCKET}/" \
+          --exclude "index.html" \
+          --exclude "version.json" \
+          --cache-control "public, max-age=31536000, immutable" \
+          --only-show-errors
+
+    - name: Publish entrypoint
+      env:
+        BUILD_PATH: ${{ steps.meta.outputs.build_path }}
+        BUCKET: ${{ inputs.s3_bucket }}
+      run: |
+        set -euo pipefail
+        # Written only after every asset it references is in place - this is the
+        # step that actually flips the release. no-store is load-bearing, not
+        # cosmetic: "/" is served through default_root_object under
+        # Managed-CachingOptimized, and this origin header is the only thing
+        # keeping it fresh between invalidations.
+        for file in index.html version.json; do
+          aws s3 cp "${BUILD_PATH}/${file}" "s3://${BUCKET}/${file}" \
+            --cache-control "no-cache, no-store, must-revalidate" \
+            --only-show-errors
+        done
+
+    - name: Invalidate CloudFront
+      env:
+        DISTRIBUTION_ID: ${{ inputs.distribution_id }}
+      run: |
+        set -euo pipefail
+        # "/" is required in addition to "/index.html": it is a distinct cache key
+        # resolved via default_root_object, and invalidating /index.html does not
+        # purge it. The hashed assets are never invalidated - their names change.
+        invalidation_id="$(aws cloudfront create-invalidation \
+          --distribution-id "$DISTRIBUTION_ID" \
+          --paths "/" "/index.html" "/version.json" \
+          --query 'Invalidation.Id' \
+          --output text)"
+        echo "Invalidation ${invalidation_id} created; waiting for it to complete"
+        aws cloudfront wait invalidation-completed \
+          --distribution-id "$DISTRIBUTION_ID" \
+          --id "$invalidation_id"
+        echo "Invalidation ${invalidation_id} completed"
+
+    - name: Verify deployment
+      env:
+        VERIFY_URL: ${{ inputs.verify_url }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+        EXPECTED_SHA: ${{ steps.meta.outputs.app_sha }}
+      run: |
+        set -euo pipefail
+        # kubernetes-rollout.yaml reports success even when every pod crashloops.
+        # This job does not get to be green unless the distribution is actually
+        # serving the build we just made.
+        url="${VERIFY_URL%/}"
+        case "$url" in
+          */version.json) ;;
+          *) url="${url}/version.json" ;;
+        esac
+
+        for attempt in 1 2 3 4 5 6; do
+          if body="$(curl -fsS --max-time 20 "$url")"; then
+            served_tag="$(printf '%s' "$body" | jq -r '.release_tag // empty')"
+            served_sha="$(printf '%s' "$body" | jq -r '.app_commit // empty')"
+            if [ "$served_tag" = "$RELEASE_TAG" ] && [ "$served_sha" = "$EXPECTED_SHA" ]; then
+              echo "Verified ${url}: ${served_tag} @ ${served_sha}"
+              exit 0
+            fi
+            echo "attempt ${attempt}: serving '${served_tag:-<none>}' @ '${served_sha:-<none>}', want '${RELEASE_TAG}' @ '${EXPECTED_SHA}'"
+          else
+            echo "attempt ${attempt}: ${url} not reachable"
+          fi
+          sleep 10
+        done
+
+        echo "::error::${url} is not serving ${RELEASE_TAG} (${EXPECTED_SHA}) after 6 attempts."
+        echo "::error::The build is archived and the root objects are written; the distribution is not serving them. Do not treat this deploy as landed."
+        exit 1
+
+    - name: Prune old releases
+      env:
+        BUCKET: ${{ inputs.s3_bucket }}
+        KEEP: ${{ inputs.keep_releases }}
+        CURRENT_PREFIX: ${{ steps.meta.outputs.release_prefix }}
+      run: |
+        set -euo pipefail
+        current="${CURRENT_PREFIX#releases/}"
+
+        # Ordered newest-first by the most recent object in each prefix. Release
+        # names do not sort chronologically (v0.0.10 < v0.0.9 lexically), so the
+        # object timestamps are the only reliable ordering.
+        ordered="$(aws s3api list-objects-v2 \
+          --bucket "$BUCKET" \
+          --prefix "releases/" \
+          --query 'Contents[].[Key,LastModified]' \
+          --output json \
+          | jq -r '(. // [])
+                   | map(select((.[0] | split("/") | length) > 2))
+                   | group_by(.[0] | split("/")[1])
+                   | map({name: (.[0][0] | split("/")[1]), ts: (map(.[1]) | max)})
+                   | sort_by(.ts) | reverse | .[].name')"
+
+        kept=0
+        while IFS= read -r name; do
+          [ -n "$name" ] || continue
+          if [ "$kept" -lt "$KEEP" ] || [ "$name" = "$current" ]; then
+            kept=$((kept + 1))
+            echo "keep   releases/${name}"
+            continue
+          fi
+          echo "prune  releases/${name}"
+          aws s3 rm "s3://${BUCKET}/releases/${name}/" --recursive --only-show-errors
+        done <<< "$ordered"
+
+        echo "Retained ${kept} release prefix(es) (keep_releases=${KEEP}, current=${current})"
