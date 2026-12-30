@@ -27,6 +27,11 @@ on:
       tag_env:
         required: true
         type: string 
+      runner:
+        description: Runner label for the build job
+        required: false
+        type: string
+        default: ubuntu-latest
 
     secrets:
       aws_access_key_id:
@@ -41,7 +46,7 @@ on:
 jobs:
   build:
     name: Pull Repository & Build
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     environment: 
       name: ${{ inputs.environment }}
     steps:
